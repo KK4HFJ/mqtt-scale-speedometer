@@ -71,7 +71,7 @@
 #define I2C_SDA            8
 #define I2C_SCL            9
 #define PN532_IRQ_PIN      6           // PN532 IRQ -> this GPIO
-#define PN532_RST_PIN      7           // PN532 RSTO -> this GPIO
+#define PN532_RST_PIN      7           // PN532 RSTO -> this GPIO (on the HiLetgo V3 it can't reset the chip)
 #define RGB_PIN            48          // onboard WS2812 (38 on DevKitC-1 v1.1); -1 = none
 #elif defined(CONFIG_IDF_TARGET_ESP32)
 #define I2C_SDA            21
@@ -349,51 +349,57 @@ void publishReading(const SpeedoReading &r, const Moving *snap) {
 }
 
 // ---- RFID -------------------------------------------------------------------------------
+// The PN532 runs in its own task and is used exactly as Adafruit's readMifare example: a
+// blocking readPassiveTargetID() that waits for a tag. (An earlier version armed the reader
+// and watched IRQ from loop(); on the bench that read one tag and then never again.)
+// Blocking costs nothing here: IR edges are timestamped in their own interrupt, and MQTT
+// runs in loop(). The 7-segment display can share the I2C bus: the ESP32 Wire library
+// locks each transaction.
 #if USE_RFID
-bool rfidListening = false;
-unsigned long rfidRearmAt = 0;
-int irqPrev = HIGH;
+struct TagRead { char uid[15]; uint32_t ms; };
+QueueHandle_t tagQueue;
 
-void rfidListen() {
-  irqPrev = HIGH;
-  rfidListening = true;
-  nfc.startPassiveTargetIDDetection(PN532_MIFARE_ISO14443A);   // IRQ goes LOW when a tag is seen
+void rfidTask(void *) {
+  for (;;) {
+    uint8_t uid[7], len = 0;
+    if (nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &len) && len > 0 && len <= 7) {
+      TagRead t;
+      t.ms = millis();
+      for (int i = 0; i < len; i++) sprintf(t.uid + i * 2, "%02X", uid[i]);
+      xQueueSend(tagQueue, &t, 0);
+      vTaskDelay(pdMS_TO_TICKS(100));                 // a tag held on the reader reads ~10 times a second
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
 }
 
 void rfidBegin() {
   nfc.begin();
-  uint32_t v = nfc.getFirmwareVersion();
-  if (!v) { Serial.println("PN532 not found: check wiring and the I2C DIP switches"); return; }
+  uint32_t v = 0;
+  for (int i = 0; i < 3 && !v; i++) { v = nfc.getFirmwareVersion(); if (!v) delay(200); }
+  if (!v) { Serial.println("PN532 not found: check wiring and the I2C DIP switches (power-cycle it)"); return; }
   Serial.printf("PN532 firmware %lu.%lu\n", (v >> 16) & 0xFF, (v >> 8) & 0xFF);
   nfc.SAMConfig();
   rfidOk = true;
-  rfidListen();
+  tagQueue = xQueueCreate(8, sizeof(TagRead));
+  xTaskCreate(rfidTask, "rfid", 4096, nullptr, 1, nullptr);
 }
 
+// In loop(): publish each tag the reader task found.
 void rfidPoll() {
   if (!rfidOk) return;
-  if (!rfidListening) {
-    if (millis() >= rfidRearmAt) rfidListen();
-    return;
+  TagRead t;
+  while (xQueueReceive(tagQueue, &t, 0) == pdTRUE) {
+    if (!recent.add(t.uid, t.ms)) continue;          // same loco still on the reader
+    TagInfo *e = findTag(t.uid);
+    char j[120];
+    if (e) snprintf(j, sizeof j, "{\"uid\":\"%s\",\"cab\":%d,\"loco\":\"%s\"}", t.uid, e->cab, e->name);
+    else snprintf(j, sizeof j, "{\"uid\":\"%s\",\"known\":false}", t.uid);
+    Serial.println(j);
+    if (mqtt.connected()) mqtt.publish((base + "/tag").c_str(), j, false);
+    tagFlashUntil = millis() + 300;
   }
-  int irq = digitalRead(PN532_IRQ_PIN);
-  bool fell = (irq == LOW && irqPrev == HIGH);
-  irqPrev = irq;
-  if (!fell) return;
-  uint8_t uid[7], len = 0;
-  rfidListening = false;
-  rfidRearmAt = millis() + 150;                     // listen again shortly
-  if (!nfc.readDetectedPassiveTargetID(uid, &len) || len == 0 || len > 7) return;
-  char hex[15];
-  for (int i = 0; i < len; i++) sprintf(hex + i * 2, "%02X", uid[i]);
-  if (!recent.add(hex, millis())) return;           // same loco still on the reader
-  TagInfo *e = findTag(hex);
-  char j[120];
-  if (e) snprintf(j, sizeof j, "{\"uid\":\"%s\",\"cab\":%d,\"loco\":\"%s\"}", hex, e->cab, e->name);
-  else snprintf(j, sizeof j, "{\"uid\":\"%s\",\"known\":false}", hex);
-  Serial.println(j);
-  if (mqtt.connected()) mqtt.publish((base + "/tag").c_str(), j, false);
-  tagFlashUntil = millis() + 300;
 }
 #endif
 
