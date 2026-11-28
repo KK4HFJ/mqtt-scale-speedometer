@@ -15,6 +15,7 @@ rebuilt for a connected layout:
 | 7-segment display only | **MQTT** readings + the same optional 7-segment display |
 | Distance and scale fixed in the code | Change them over MQTT; they're saved in flash |
 | — | Names the loco when only one is moving (from [dccex_mqtt_bridge](https://github.com/KK4HFJ/dccex-panelworks/tree/main/mqtt)) |
+| — | Optional **RFID**: a tag under each loco names it for certain, even with several trains running, and lists every unit of a lash-up |
 
 ## Hardware
 
@@ -22,12 +23,14 @@ rebuilt for a connected layout:
 - Two reflective IR sensors (IR LED + phototransistor, or a ready-made IR obstacle module), mounted
   between the rails **no higher than the railheads** so couplers can't catch them
 - Optional: Adafruit 0.56" 4-digit 7-segment I2C backpack (0x70)
+- Optional: PN532 NFC/RFID board (tested target: HiLetgo PN532 V3) plus an NTAG213 sticker under each loco
 
 | Signal | Default GPIO |
 |---|---|
 | Sensor A | 4 |
 | Sensor B | 5 |
-| 7-segment SDA / SCL | 8 / 9 |
+| 7-segment and PN532 SDA / SCL | 8 / 9 (shared I2C bus) |
+| PN532 IRQ / RSTO | 6 / 7 |
 | Onboard RGB | 48 (38 on DevKitC-1 v1.1) |
 
 Sensor pins must be GPIO 0–31 (they're read straight from the input register in the interrupt). Most IR
@@ -36,6 +39,27 @@ part: power the sensors from 3.3 V, or make sure their output never goes above 3
 
 Measure the sensor spacing **centre to centre** as carefully as you can: a 1/8" error on 24" is 0.5 %
 on every reading.
+
+## RFID: which loco it was
+
+Set `USE_RFID 1` and install **Adafruit PN532**. On the HiLetgo V3, set the DIP switches to I2C
+(switch 1 ON, switch 2 OFF), power it from 3.3 V, and wire SDA, SCL, IRQ and RSTO. The IRQ pin means
+the ESP32 doesn't wait on the reader: the PN532 says when it has a tag.
+
+- **Reader:** the board is about 43 mm square, wider than HO track, so it goes *under* the track: cut
+  the roadbed so the antenna sits right under the ties, near the IR sensors.
+- **Tags:** NTAG213 stickers on the loco's underside (fuel tank, or the tender on a steam loco). A 25 mm
+  round tag gives the most range and fits under an HO diesel; N scale needs smaller tags (10-15 mm),
+  which read at shorter range. Metal right behind a tag kills it: put it on plastic, or use
+  "anti-metal" (ferrite-backed) tags.
+- **Register a loco** (retained, one topic per tag, shared by every reader on the layout):
+  `mosquitto_pub -r -t layout/tags/04A1B2C3 -m '{"cab":3,"name":"GP38 2041"}'`.
+  An unregistered tag shows up on `.../tag` with `"known":false`, which is how you find its UID.
+  An empty retained message unregisters it.
+
+With RFID on, a reading is published when the whole train has cleared the sensors (the 7-segment still
+shows the speed straight away), so every tag on the train is in it. The first registered tag is taken
+as the lead loco; its DCC speed step comes from the bridge at the moment it was timed.
 
 ## Speed
 
@@ -62,15 +86,19 @@ Prefix `layout/speedo/<NODE_NAME>`:
 
 | Topic | Payload |
 |---|---|
-| `.../reading` (retained) | `{"mph":42.1,"kmh":67.8,"dir":"AB","ms":1234.5,"scale":87,"distance_in":24.00,"count":7,"cab":3,"step":40}` |
+| `.../reading` (retained) | `{"mph":42.1,"kmh":67.8,"dir":"AB","ms":1234.5,"scale":87,"distance_in":24.00,"count":7,"cab":3,"step":40,"by":"only_moving"}` |
+| `.../reading` with RFID | `{..., "tags":["04A1B2C3","04D5E6F7"],"loco":"GP38 2041","cab":3,"step":40,"by":"tag"}` |
+| `.../tag` | `{"uid":"04A1B2C3","cab":3,"loco":"GP38 2041"}` each time a tag passes (`"known":false` if unregistered) |
+| `layout/tags/<uid>` (retained, you publish) | `{"cab":3,"name":"GP38 2041"}`: the tag register |
 | `.../event` | `timeout` when a timing never finished |
 | `.../status` (retained) | `online` / `offline` (Last Will) |
 | `.../diag` (retained, every 60 s) | `{"boots":1,"reason":"power-on","uptime_s":3600,"heap":210000,"rssi":-61}` |
 | `.../config` (retained) | `{"distance_in":24.00,"scale":87,"timeout_s":30,"clear_s":2.0}` |
 | `.../config/set` | any of those keys, e.g. `{"distance_in":23.875}` or `{"scale":160}` |
 
-`cab` and `step` (the loco's DCC-EX speed step, 1–126) are included only when exactly one loco is
-moving, according to `layout/loco/+` from the bridge. That pairing of "step N gives X scale mph" is
+Without RFID, `cab` and `step` (the loco's DCC-EX speed step, 1–126) are included only when exactly
+one loco is moving, according to `layout/loco/+` from the bridge (`"by":"only_moving"`). With a
+registered tag they're always there (`"by":"tag"`). That pairing of "step N gives X scale mph" is
 the raw material for speed tables and matching locos for consists.
 
 Watch it: `mosquitto_sub -v -t 'layout/speedo/#'`
@@ -85,11 +113,14 @@ g++ -std=c++17 -I../speedometer -o speedo_test speedo_test.cpp && ./speedo_test
 ```
 
 It checks the formula, both directions, a 10-car train giving one reading, two trains in opposite
-directions, a stopped train timing out, and timing across the `micros()` wrap.
+directions, a stopped train timing out, timing across the `micros()` wrap, and which RFID tags
+belong to a train (`tag_window.h`: a loco parked on the reader counted once, lash-ups in order, old
+tags ignored).
 
 ## Status
 
-Timing logic: passes the host tests. Firmware: written for the ESP32, hardware test pending.
+Timing and tag logic: pass the host tests. Firmware: written for the ESP32, hardware test pending
+(sensors, then the PN532).
 
 ## License
 
