@@ -1,0 +1,4 @@
+secrets.h
+__pycache__/
+*.o
+test/speedo_test
