@@ -48,8 +48,10 @@ on every reading.
 ## RFID: which loco it was
 
 Set `USE_RFID 1` and install **Adafruit PN532**. On the HiLetgo V3, set the DIP switches to I2C
-(switch 1 ON, switch 2 OFF), power it from 3.3 V, and wire SDA, SCL, IRQ and RSTO. The IRQ pin means
-the ESP32 doesn't wait on the reader: the PN532 says when it has a tag.
+(switch 1 ON, switch 2 OFF), power it from 3.3 V, and wire SDA, SCL, IRQ and RSTO as in the table
+(the Adafruit library uses IRQ to know when the reader has an answer). The reader runs in its own task,
+used the same way as Adafruit's `readMifare` example. On the HiLetgo V3, RSTO is the chip's reset
+*output*, so the ESP32 can't reset the PN532: if it's ever "not found" after a reset, power-cycle it.
 
 - **Reader:** the board is about 43 mm square, wider than HO track, so it goes *under* the track: cut
   the roadbed so the antenna sits right under the ties, near the IR sensors.
@@ -129,7 +131,10 @@ tags ignored).
 - Hardware, 28 Nov 2026, classic ESP32 (core 3.3.12), LM393 IR module plus a jumper: A→B, B→A, many
   passes giving one reading, timeout and recovery, and config saved across a reboot all pass. Compiles
   for the S3 and the classic ESP32, with RFID on or off.
-- Not yet tested on hardware: the PN532, the status LED, cab/step with the bridge running.
+- PN532, first bench test (classic ESP32, MIFARE card): read the first tag, then nothing (the old
+  IRQ-armed code). Rewritten 28 Nov to use the library's blocking read in its own task, the way
+  Adafruit's example works, which passed every test on the same wiring. Re-test pending.
+- Not yet tested on hardware: the status LED, cab/step with the bridge running.
 
 ## License
 
