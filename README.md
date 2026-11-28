@@ -19,22 +19,27 @@ rebuilt for a connected layout:
 
 ## Hardware
 
-- Any ESP32 (tested target: ESP32-S3 DevKitC-1, with its onboard RGB LED as a status light)
+- An ESP32-S3 (onboard RGB LED as a status light) or a classic ESP32 (tested: ESP32-D0WDQ6 DevKit)
 - Two reflective IR sensors (IR LED + phototransistor, or a ready-made IR obstacle module), mounted
   between the rails **no higher than the railheads** so couplers can't catch them
 - Optional: Adafruit 0.56" 4-digit 7-segment I2C backpack (0x70)
 - Optional: PN532 NFC/RFID board (tested target: HiLetgo PN532 V3) plus an NTAG213 sticker under each loco
 
-| Signal | Default GPIO |
-|---|---|
-| Sensor A | 4 |
-| Sensor B | 5 |
-| 7-segment and PN532 SDA / SCL | 8 / 9 (shared I2C bus) |
-| PN532 IRQ / RSTO | 6 / 7 |
-| Onboard RGB | 48 (38 on DevKitC-1 v1.1) |
+| Signal | ESP32-S3 | Classic ESP32 |
+|---|---|---|
+| Sensor A | 4 | 4 |
+| Sensor B | 5 | 5 |
+| 7-segment and PN532 SDA / SCL (shared I2C) | 8 / 9 | 21 / 22 |
+| PN532 IRQ / RSTO | 6 / 7 | 25 / 26 |
+| Onboard RGB | 48 (38 on DevKitC-1 v1.1) | none |
+
+The sketch picks the column for the board you compile for. On a classic ESP32, GPIO 6–11 belong to
+the flash chip: never use them.
 
 Sensor pins must be GPIO 0–31 (they're read straight from the input register in the interrupt). Most IR
-modules pull their output **low** when they see a car (`SENSOR_ACTIVE_LOW 1`). The ESP32 is a 3.3 V
+modules pull their output **low** when they see a car (`SENSOR_ACTIVE_LOW 1`); the inputs have pull-ups,
+so a plain switch to GND works for bench testing. Cheap LM393 IR boards chatter for about a millisecond
+on every slow edge; the interrupt keeps the first change and ignores the rest for `GLITCH_US` (3 ms). The ESP32 is a 3.3 V
 part: power the sensors from 3.3 V, or make sure their output never goes above 3.3 V.
 
 Measure the sensor spacing **centre to centre** as carefully as you can: a 1/8" error on 24" is 0.5 %
@@ -97,7 +102,8 @@ Prefix `layout/speedo/<NODE_NAME>`:
 | `.../config/set` | any of those keys, e.g. `{"distance_in":23.875}` or `{"scale":160}` |
 
 Without RFID, `cab` and `step` (the loco's DCC-EX speed step, 1–126) are included only when exactly
-one loco is moving, according to `layout/loco/+` from the bridge (`"by":"only_moving"`). With a
+one loco is moving, according to `layout/loco/+` from the bridge (`"by":"only_moving"`), and only
+while `layout/bridge/status` is `online` (the retained loco topics outlive the bridge). With a
 registered tag they're always there (`"by":"tag"`). That pairing of "step N gives X scale mph" is
 the raw material for speed tables and matching locos for consists.
 
@@ -119,8 +125,11 @@ tags ignored).
 
 ## Status
 
-Timing and tag logic: pass the host tests. Firmware: written for the ESP32, hardware test pending
-(sensors, then the PN532).
+- Timing and tag logic: pass the host tests.
+- Hardware, 28 Nov 2026, classic ESP32 (core 3.3.12), LM393 IR module plus a jumper: A→B, B→A, many
+  passes giving one reading, timeout and recovery, and config saved across a reboot all pass. Compiles
+  for the S3 and the classic ESP32, with RFID on or off.
+- Not yet tested on hardware: the PN532, the status LED, cab/step with the bridge running.
 
 ## License
 
