@@ -26,11 +26,12 @@
 //   .../diag        {"boots":..,"reason":"..","uptime_s":..,"heap":..,"rssi":..} every 60 s
 //   .../config      {"distance_in":24.00,"scale":87,"timeout_s":30,"clear_s":2.0} retained
 //   .../config/set  send any of those keys to change them; saved in flash
-//   subscribes layout/loco/+ (from the bridge) to know which loco is moving
+//   subscribes layout/loco/+ and layout/bridge/status (from the bridge) to know which loco
+//     is moving; ignored while the bridge is offline
 //   subscribes layout/tags/+ : the tag register, shared by every reader on the layout.
 //     Register a loco (retained): layout/tags/04A1B2C3  {"cab":3,"name":"GP38 2041"}
 //
-// Hardware: any ESP32 (tested target: ESP32-S3 DevKitC-1). Two reflective IR sensors
+// Hardware: ESP32-S3 or classic ESP32 (pins are set per board below). Two reflective IR sensors
 // between the rails, no higher than the railheads, DISTANCE_IN apart (centre to centre).
 // Optional: Adafruit 0.56" 4-digit 7-segment I2C backpack (address 0x70), as in 2016.
 // Optional: PN532 NFC/RFID board (HiLetgo V3 etc.) in I2C mode, on the same I2C pins,
@@ -62,12 +63,25 @@
 #define PREFIX             "layout"
 #define USE_7SEG           0           // 1 = Adafruit 7-segment backpack on I2C
 #define USE_RFID           0           // 1 = PN532 RFID reader on I2C (DIP switches: 1 ON, 2 OFF)
-#define PN532_IRQ_PIN      6           // PN532 IRQ -> this GPIO
-#define PN532_RST_PIN      7           // PN532 RSTO -> this GPIO
 #define TAG_BEFORE_S       5           // a tag counts for a train if seen up to 5 s before timing starts
+#define GLITCH_US          3000        // ignore a sensor flickering within 3 ms of its last change
+
+// Board pins. On a classic ESP32, GPIO 6-11 are the flash chip: never use them.
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
 #define I2C_SDA            8
 #define I2C_SCL            9
-#define RGB_PIN            48          // onboard WS2812 shows state; -1 = none
+#define PN532_IRQ_PIN      6           // PN532 IRQ -> this GPIO
+#define PN532_RST_PIN      7           // PN532 RSTO -> this GPIO
+#define RGB_PIN            48          // onboard WS2812 (38 on DevKitC-1 v1.1); -1 = none
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+#define I2C_SDA            21
+#define I2C_SCL            22
+#define PN532_IRQ_PIN      25
+#define PN532_RST_PIN      26
+#define RGB_PIN            -1          // most classic ESP32 boards have no RGB LED
+#else
+#error "Set I2C_SDA, I2C_SCL, PN532_IRQ_PIN, PN532_RST_PIN and RGB_PIN for this board"
+#endif
 
 #if USE_7SEG
 #include <Wire.h>
@@ -97,10 +111,17 @@ uint32_t boots = 0, count = 0;
 unsigned long lastDiag = 0;
 String base;
 
+// The Arduino IDE puts its own function prototypes above the first function, so the
+// structs they use have to be declared before then.
+struct Moving;
+struct TagInfo;
+
 // ---- sensor edges, timestamped in the interrupt ----------------------------------------
 struct Edge { uint32_t us; uint8_t a, b; };
 volatile Edge ring[32];
 volatile uint8_t head = 0, tail = 0;
+volatile uint8_t recA = 0, recB = 0;          // the state last recorded for each sensor
+volatile uint32_t changedA = 0, changedB = 0; // and when it last changed
 
 // Read the pin straight from the GPIO input register: safe in an interrupt even while
 // Preferences is writing to flash (digitalRead() lives in flash and might not be).
@@ -109,16 +130,29 @@ static inline IRAM_ATTR bool covered(int pin) {
   return SENSOR_ACTIVE_LOW ? !high : high;
 }
 
+// IR comparator boards without hysteresis chatter for a millisecond or so on every slow
+// edge. The first change is the one that counts (it's the timestamp we want); further
+// changes on the same sensor within GLITCH_US are ignored. loop() also reads the live pin
+// state, so whatever the sensor settles on is never missed.
 void IRAM_ATTR onEdge() {
+  uint32_t now = micros();
+  bool changed = false;
+  uint8_t a = covered(SENSOR_A_PIN), b = covered(SENSOR_B_PIN);
+  if (a != recA && now - changedA >= GLITCH_US) { recA = a; changedA = now; changed = true; }
+  if (b != recB && now - changedB >= GLITCH_US) { recB = b; changedB = now; changed = true; }
+  if (!changed) return;
   uint8_t next = (head + 1) & 31;
-  if (next == tail) return;                 // full: drop (can't happen at train speeds)
-  ring[head].us = micros();
-  ring[head].a = covered(SENSOR_A_PIN);
-  ring[head].b = covered(SENSOR_B_PIN);
+  if (next == tail) return;                 // full: drop this one; the older edges keep their order
+  ring[head].us = now;
+  ring[head].a = recA;
+  ring[head].b = recB;
   head = next;
 }
 
 // ---- which loco is moving (from the bridge) ---------------------------------------------
+// Only trusted while layout/bridge/status is "online": the retained layout/loco/<cab>
+// messages are left behind when the bridge stops, and would credit a loco that isn't running.
+bool bridgeOnline = false;
 const int MAX_LOCOS = 16;
 struct Moving { int cab; int step; } moving[MAX_LOCOS];
 
@@ -246,6 +280,8 @@ void onMessage(char *topic, byte *payload, unsigned int len) {
       jsonNumber(msg, "speed", sp);
       setMoving(rest.toInt(), (int)sp);
     }
+  } else if (t == PREFIX "/bridge/status") {
+    bridgeOnline = !strcmp(msg, "online");
   } else if (t.startsWith(PREFIX "/tags/")) {  // layout/tags/<uid>: {"cab":3,"name":"GP38 2041"}
     String uid = t.substring(strlen(PREFIX "/tags/"));
     uid.toUpperCase();
@@ -272,6 +308,7 @@ bool connectMqtt() {
   mqtt.subscribe((base + "/config/set").c_str());
   mqtt.subscribe(PREFIX "/loco/+");
   mqtt.subscribe(PREFIX "/tags/+");
+  mqtt.subscribe(PREFIX "/bridge/status");
   publishConfig();
   publishDiag();
   lastDiag = millis();
@@ -374,8 +411,10 @@ void setup() {
   applySettings();
   base = String(PREFIX "/speedo/") + NODE_NAME;
 
-  pinMode(SENSOR_A_PIN, INPUT);
-  pinMode(SENSOR_B_PIN, INPUT);
+  pinMode(SENSOR_A_PIN, INPUT_PULLUP);       // harmless with IR modules; stops a bare switch floating
+  pinMode(SENSOR_B_PIN, INPUT_PULLUP);
+  recA = covered(SENSOR_A_PIN);
+  recB = covered(SENSOR_B_PIN);
   attachInterrupt(digitalPinToInterrupt(SENSOR_A_PIN), onEdge, CHANGE);
   attachInterrupt(digitalPinToInterrupt(SENSOR_B_PIN), onEdge, CHANGE);
 
@@ -412,7 +451,8 @@ void took(const SpeedoReading &r) {
   if (!r.valid) return;
   show(r.scaleMph);                                  // display: right away
   pendingReading = r;                                // MQTT: when the train has cleared
-  memcpy(pendingMoving, moving, sizeof moving);
+  if (bridgeOnline) memcpy(pendingMoving, moving, sizeof moving);
+  else memset(pendingMoving, 0, sizeof pendingMoving);
   pending = true;
 }
 
