@@ -11,22 +11,32 @@
 //   - MQTT: readings, status, health, and settings you can change without reflashing
 //   - it names the loco when only one is moving (from dccex_mqtt_bridge.py), which is
 //     what makes automatic speed matching possible
+//   - optional RFID (PN532): a tag under each loco says exactly which loco it was, even
+//     with several trains running, and every unit of a lash-up
 //
 // MQTT (prefix layout/speedo/<NODE_NAME>):
 //   .../reading     {"mph":42.1,"kmh":67.8,"dir":"AB","ms":1234.5,"scale":87,
 //                    "distance_in":24.00,"count":7,"cab":3,"step":40}   retained;
-//                    cab/step only when exactly one loco is moving
+//                    cab/step only when exactly one loco is moving; with RFID:
+//                    "tags":["04A1B2C3"],"loco":"GP38 2041","cab":3,"step":40,"by":"tag"
+//   .../tag         {"uid":"04A1B2C3","cab":3,"loco":"GP38 2041"} each time a tag passes
+//                    ("known":false for a tag that isn't registered yet; not retained)
 //   .../event       "timeout" when a timing never finished (not retained)
 //   .../status      online / offline (Last Will, retained)
 //   .../diag        {"boots":..,"reason":"..","uptime_s":..,"heap":..,"rssi":..} every 60 s
 //   .../config      {"distance_in":24.00,"scale":87,"timeout_s":30,"clear_s":2.0} retained
 //   .../config/set  send any of those keys to change them; saved in flash
 //   subscribes layout/loco/+ (from the bridge) to know which loco is moving
+//   subscribes layout/tags/+ : the tag register, shared by every reader on the layout.
+//     Register a loco (retained): layout/tags/04A1B2C3  {"cab":3,"name":"GP38 2041"}
 //
 // Hardware: any ESP32 (tested target: ESP32-S3 DevKitC-1). Two reflective IR sensors
 // between the rails, no higher than the railheads, DISTANCE_IN apart (centre to centre).
 // Optional: Adafruit 0.56" 4-digit 7-segment I2C backpack (address 0x70), as in 2016.
-// Libraries: PubSubClient; if USE_7SEG: Adafruit LED Backpack + Adafruit GFX.
+// Optional: PN532 NFC/RFID board (HiLetgo V3 etc.) in I2C mode, on the same I2C pins,
+// with its IRQ pin wired, so reading tags never holds up the loop.
+// Libraries: PubSubClient; if USE_7SEG: Adafruit LED Backpack + Adafruit GFX;
+// if USE_RFID: Adafruit PN532.
 // Copy secrets.example.h to secrets.h and fill it in.
 
 #include <WiFi.h>
@@ -35,6 +45,7 @@
 #include <Preferences.h>
 #include "secrets.h"
 #include "speedo_core.h"
+#include "tag_window.h"
 #include "soc/soc.h"
 #include "soc/gpio_reg.h"
 
@@ -50,6 +61,10 @@
 #define DEFAULT_SCALE      87          // HO 87, N 160, O 48, S 64, TT 120, Z 220, G 22.5..29
 #define PREFIX             "layout"
 #define USE_7SEG           0           // 1 = Adafruit 7-segment backpack on I2C
+#define USE_RFID           0           // 1 = PN532 RFID reader on I2C (DIP switches: 1 ON, 2 OFF)
+#define PN532_IRQ_PIN      6           // PN532 IRQ -> this GPIO
+#define PN532_RST_PIN      7           // PN532 RSTO -> this GPIO
+#define TAG_BEFORE_S       5           // a tag counts for a train if seen up to 5 s before timing starts
 #define I2C_SDA            8
 #define I2C_SCL            9
 #define RGB_PIN            48          // onboard WS2812 shows state; -1 = none
@@ -60,6 +75,12 @@
 #include "Adafruit_LEDBackpack.h"
 Adafruit_7segment display = Adafruit_7segment();
 #endif
+#if USE_RFID
+#include <Wire.h>
+#include <Adafruit_PN532.h>
+Adafruit_PN532 nfc(PN532_IRQ_PIN, PN532_RST_PIN, &Wire);
+#endif
+bool rfidOk = false;
 
 WiFiClient plain;
 WiFiClientSecure tls;
@@ -110,11 +131,28 @@ void setMoving(int cab, int step) {
   if (step > 0 && freeSlot >= 0) moving[freeSlot] = {cab, step};
 }
 
-bool onlyMover(int &cab, int &step) {
-  int n = 0;
-  for (int i = 0; i < MAX_LOCOS; i++) if (moving[i].cab) { n++; cab = moving[i].cab; step = moving[i].step; }
-  return n == 1;
+int stepOf(const Moving *snap, int cab) {
+  for (int i = 0; i < MAX_LOCOS; i++) if (snap[i].cab == cab) return snap[i].step;
+  return 0;
 }
+
+// ---- tag register (layout/tags/<uid>, retained) and recent tags ---------------------------
+const int MAX_TAGS = 64;
+struct TagInfo { char uid[15]; int cab; char name[25]; } tags[MAX_TAGS];
+RecentTags recent;
+
+TagInfo *findTag(const char *uid) {
+  for (int i = 0; i < MAX_TAGS; i++) if (tags[i].uid[0] && !strcmp(tags[i].uid, uid)) return &tags[i];
+  return nullptr;
+}
+
+// A reading waits here until the whole train has cleared the sensors, so every tag on
+// the train (lead loco, lash-up) has been read. The display shows it straight away.
+bool pending = false;
+SpeedoReading pendingReading;
+Moving pendingMoving[MAX_LOCOS];     // who was moving at the moment it was timed
+uint32_t timingStartMs = 0;
+unsigned long tagFlashUntil = 0;     // status LED flashes cyan when a tag is read
 
 // ---- helpers ----------------------------------------------------------------------------
 void rgb(int r, int g, int b) {
@@ -149,6 +187,17 @@ bool jsonNumber(const char *json, const char *key, float &out) {
   return true;
 }
 
+bool jsonString(const char *json, const char *key, char *out, size_t size) {
+  char pat[32];
+  snprintf(pat, sizeof pat, "\"%s\"", key);
+  const char *p = strstr(json, pat);
+  if (!p || !(p = strchr(p + strlen(pat), ':')) || !(p = strchr(p, '"'))) return false;
+  size_t n = 0;
+  for (p++; *p && *p != '"' && n < size - 1; p++) if (*p != '\\') out[n++] = *p;
+  out[n] = 0;
+  return true;
+}
+
 void applySettings() {
   core = SpeedoCore(distanceIn, scale, timeoutS * 1000UL, (uint32_t)(clearS * 1000));
 }
@@ -161,9 +210,10 @@ void publishConfig() {
 }
 
 void publishDiag() {
-  char j[160];
-  snprintf(j, sizeof j, "{\"boots\":%lu,\"reason\":\"%s\",\"uptime_s\":%lu,\"heap\":%lu,\"rssi\":%d}",
-           (unsigned long)boots, resetReason(), millis() / 1000, (unsigned long)ESP.getFreeHeap(), WiFi.RSSI());
+  char j[180];
+  snprintf(j, sizeof j, "{\"boots\":%lu,\"reason\":\"%s\",\"uptime_s\":%lu,\"heap\":%lu,\"rssi\":%d,\"rfid\":%s}",
+           (unsigned long)boots, resetReason(), millis() / 1000, (unsigned long)ESP.getFreeHeap(), WiFi.RSSI(),
+           USE_RFID ? (rfidOk ? "true" : "false") : "null");
   mqtt.publish((base + "/diag").c_str(), j, true);
 }
 
@@ -196,6 +246,19 @@ void onMessage(char *topic, byte *payload, unsigned int len) {
       jsonNumber(msg, "speed", sp);
       setMoving(rest.toInt(), (int)sp);
     }
+  } else if (t.startsWith(PREFIX "/tags/")) {  // layout/tags/<uid>: {"cab":3,"name":"GP38 2041"}
+    String uid = t.substring(strlen(PREFIX "/tags/"));
+    uid.toUpperCase();
+    if (uid.length() == 0 || uid.length() > 14) return;
+    TagInfo *e = findTag(uid.c_str());
+    if (len == 0) { if (e) e->uid[0] = 0; return; }   // empty retained message = unregister
+    if (!e) for (int i = 0; i < MAX_TAGS && !e; i++) if (!tags[i].uid[0]) e = &tags[i];
+    if (!e) return;                                    // register full
+    float cab = 0;
+    jsonNumber(msg, "cab", cab);
+    e->cab = (int)cab;
+    if (!jsonString(msg, "name", e->name, sizeof e->name)) e->name[0] = 0;
+    strncpy(e->uid, uid.c_str(), sizeof e->uid);
   }
 }
 
@@ -208,6 +271,7 @@ bool connectMqtt() {
   mqtt.publish(will.c_str(), "online", true);
   mqtt.subscribe((base + "/config/set").c_str());
   mqtt.subscribe(PREFIX "/loco/+");
+  mqtt.subscribe(PREFIX "/tags/+");
   publishConfig();
   publishDiag();
   lastDiag = millis();
@@ -215,17 +279,86 @@ bool connectMqtt() {
   return true;
 }
 
-void publishReading(const SpeedoReading &r) {
+void publishReading(const SpeedoReading &r, const Moving *snap) {
   count++;
-  char j[200];
+  char j[400];
   int n = snprintf(j, sizeof j, "{\"mph\":%.1f,\"kmh\":%.1f,\"dir\":\"%s\",\"ms\":%.1f,\"scale\":%g,\"distance_in\":%.2f,\"count\":%lu",
                    r.scaleMph, r.scaleKmh, r.dir, r.us / 1000.0, scale, distanceIn, (unsigned long)count);
-  int cab, step;
-  if (onlyMover(cab, step)) n += snprintf(j + n, sizeof j - n, ",\"cab\":%d,\"step\":%d", cab, step);
+  // Tags seen on this train: from TAG_BEFORE_S before the timing started until now.
+  const char *seen[4];
+  int nt = recent.since(timingStartMs - TAG_BEFORE_S * 1000UL, millis(), seen, 4);
+  TagInfo *lead = nullptr;
+  if (nt) {
+    n += snprintf(j + n, sizeof j - n, ",\"tags\":[");
+    for (int i = 0; i < nt; i++) {
+      n += snprintf(j + n, sizeof j - n, "%s\"%s\"", i ? "," : "", seen[i]);
+      if (!lead) lead = findTag(seen[i]);           // first registered tag = the lead loco
+    }
+    n += snprintf(j + n, sizeof j - n, "]");
+  }
+  int cab = 0, step = 0;
+  if (lead) {
+    n += snprintf(j + n, sizeof j - n, ",\"loco\":\"%s\"", lead->name);
+    if (lead->cab) n += snprintf(j + n, sizeof j - n, ",\"cab\":%d,\"step\":%d", lead->cab, stepOf(snap, lead->cab));
+    n += snprintf(j + n, sizeof j - n, ",\"by\":\"tag\"");
+  } else {
+    int movers = 0;
+    for (int i = 0; i < MAX_LOCOS; i++) if (snap[i].cab) { movers++; cab = snap[i].cab; step = snap[i].step; }
+    if (movers == 1) n += snprintf(j + n, sizeof j - n, ",\"cab\":%d,\"step\":%d,\"by\":\"only_moving\"", cab, step);
+  }
   snprintf(j + n, sizeof j - n, "}");
   Serial.println(j);
   if (mqtt.connected()) mqtt.publish((base + "/reading").c_str(), j, true);
 }
+
+// ---- RFID -------------------------------------------------------------------------------
+#if USE_RFID
+bool rfidListening = false;
+unsigned long rfidRearmAt = 0;
+int irqPrev = HIGH;
+
+void rfidListen() {
+  irqPrev = HIGH;
+  rfidListening = true;
+  nfc.startPassiveTargetIDDetection(PN532_MIFARE_ISO14443A);   // IRQ goes LOW when a tag is seen
+}
+
+void rfidBegin() {
+  nfc.begin();
+  uint32_t v = nfc.getFirmwareVersion();
+  if (!v) { Serial.println("PN532 not found: check wiring and the I2C DIP switches"); return; }
+  Serial.printf("PN532 firmware %lu.%lu\n", (v >> 16) & 0xFF, (v >> 8) & 0xFF);
+  nfc.SAMConfig();
+  rfidOk = true;
+  rfidListen();
+}
+
+void rfidPoll() {
+  if (!rfidOk) return;
+  if (!rfidListening) {
+    if (millis() >= rfidRearmAt) rfidListen();
+    return;
+  }
+  int irq = digitalRead(PN532_IRQ_PIN);
+  bool fell = (irq == LOW && irqPrev == HIGH);
+  irqPrev = irq;
+  if (!fell) return;
+  uint8_t uid[7], len = 0;
+  rfidListening = false;
+  rfidRearmAt = millis() + 150;                     // listen again shortly
+  if (!nfc.readDetectedPassiveTargetID(uid, &len) || len == 0 || len > 7) return;
+  char hex[15];
+  for (int i = 0; i < len; i++) sprintf(hex + i * 2, "%02X", uid[i]);
+  if (!recent.add(hex, millis())) return;           // same loco still on the reader
+  TagInfo *e = findTag(hex);
+  char j[120];
+  if (e) snprintf(j, sizeof j, "{\"uid\":\"%s\",\"cab\":%d,\"loco\":\"%s\"}", hex, e->cab, e->name);
+  else snprintf(j, sizeof j, "{\"uid\":\"%s\",\"known\":false}", hex);
+  Serial.println(j);
+  if (mqtt.connected()) mqtt.publish((base + "/tag").c_str(), j, false);
+  tagFlashUntil = millis() + 300;
+}
+#endif
 
 // ---- setup / loop -----------------------------------------------------------------------
 void setup() {
@@ -246,10 +379,15 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(SENSOR_A_PIN), onEdge, CHANGE);
   attachInterrupt(digitalPinToInterrupt(SENSOR_B_PIN), onEdge, CHANGE);
 
-#if USE_7SEG
+#if USE_7SEG || USE_RFID
   Wire.begin(I2C_SDA, I2C_SCL);
+#endif
+#if USE_7SEG
   display.begin(0x70);
   show(0);
+#endif
+#if USE_RFID
+  rfidBegin();
 #endif
 
   WiFi.mode(WIFI_STA);
@@ -264,6 +402,20 @@ void setup() {
                 resetReason(), distanceIn, scale);
 }
 
+// Called with every update: notes when a timing starts, and holds a finished reading.
+void took(const SpeedoReading &r) {
+  static SpeedoCore::State was = SpeedoCore::IDLE;
+  SpeedoCore::State now = core.state();
+  if (was == SpeedoCore::IDLE && (now == SpeedoCore::TIMING_AB || now == SpeedoCore::TIMING_BA))
+    timingStartMs = millis();
+  was = now;
+  if (!r.valid) return;
+  show(r.scaleMph);                                  // display: right away
+  pendingReading = r;                                // MQTT: when the train has cleared
+  memcpy(pendingMoving, moving, sizeof moving);
+  pending = true;
+}
+
 void loop() {
   // 1. Feed every timestamped edge to the timer, in order.
   while (tail != head) {
@@ -272,18 +424,24 @@ void loop() {
     e.us = ring[tail].us; e.a = ring[tail].a; e.b = ring[tail].b;
     tail = (tail + 1) & 31;
     interrupts();
-    SpeedoReading r = core.update(e.a, e.b, e.us);
-    if (r.valid) { publishReading(r); show(r.scaleMph); }
+    took(core.update(e.a, e.b, e.us));
   }
   // 2. Let it see the time pass (timeouts, "both clear for clear_s").
-  SpeedoReading r = core.update(covered(SENSOR_A_PIN), covered(SENSOR_B_PIN), micros());
-  if (r.valid) { publishReading(r); show(r.scaleMph); }
+  took(core.update(covered(SENSOR_A_PIN), covered(SENSOR_B_PIN), micros()));
+  // 3. Once the train has cleared, publish its reading with every tag seen on it.
+  if (pending && core.state() == SpeedoCore::IDLE) {
+    pending = false;
+    publishReading(pendingReading, pendingMoving);
+  }
+#if USE_RFID
+  rfidPoll();
+#endif
   if (core.timedOut()) {
     Serial.println("timeout");
     if (mqtt.connected()) mqtt.publish((base + "/event").c_str(), "timeout", false);
   }
 
-  // 3. Network.
+  // 4. Network.
   static unsigned long lastTry = 0;
   if (WiFi.status() == WL_CONNECTED) {
     if (!mqtt.connected() && millis() - lastTry > 5000) {
@@ -296,16 +454,18 @@ void loop() {
     if (mqtt.connected() && millis() - lastDiag >= 60000) { lastDiag = millis(); publishDiag(); }
   }
 
-  // 4. Status LED, written only when it changes: blue = no network, green = ready,
-  //    yellow = timing a train, dim yellow = waiting for the train to clear.
+  // 5. Status LED, written only when it changes: blue = no network, green = ready,
+  //    yellow = timing a train, dim yellow = waiting for the train to clear,
+  //    cyan flash = a tag was read.
   static int shown = -1;
-  int want = !mqtt.connected() ? 0 : core.state() == SpeedoCore::IDLE ? 1
+  int want = millis() < tagFlashUntil ? 4 : !mqtt.connected() ? 0 : core.state() == SpeedoCore::IDLE ? 1
            : core.state() == SpeedoCore::WAIT_CLEAR ? 3 : 2;
   if (want != shown) {
     shown = want;
     if (want == 0) rgb(0, 0, 20);
     else if (want == 1) rgb(0, 20, 0);
     else if (want == 2) rgb(40, 25, 0);
-    else rgb(8, 5, 0);
+    else if (want == 3) rgb(8, 5, 0);
+    else rgb(0, 25, 25);
   }
 }
