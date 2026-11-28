@@ -5,6 +5,7 @@
 #include <vector>
 #include <algorithm>
 #include "speedo_core.h"
+#include "tag_window.h"
 
 static int fails = 0;
 #define CHECK(c, msg) do { if (!(c)) { printf("FAIL: %s\n", msg); fails++; } else printf("ok:   %s\n", msg); } while (0)
@@ -92,6 +93,28 @@ int main() {
     s.update(true, false, t0);
     SpeedoReading r = s.update(false, true, t0 + 1000000u);   // wraps
     CHECK(r.valid && std::fabs(r.scaleMph - 118.6f) < 0.2f, "timing across the micros() wrap");
+  }
+  {  // RFID: tags that belong to the train just timed
+    RecentTags t;
+    CHECK(t.add("AAAA0001", 1000), "first sighting of a tag is news");
+    CHECK(!t.add("AAAA0001", 1500), "same tag again 0.5 s later is not news (loco on the reader)");
+    CHECK(t.add("AAAA0001", 9000), "same tag after a gap is news again");
+    const char *out[4];
+    int n = t.since(20000, 30000, out, 4);
+    CHECK(n == 0, "a tag seen long before the train isn't counted");
+    t.add("BBBB0002", 25000);              // lead loco
+    t.add("CCCC0003", 25400);              // second unit of a lash-up
+    t.add("BBBB0002", 25600);              // lead seen again
+    n = t.since(20000, 30000, out, 4);
+    CHECK(n == 2 && !strcmp(out[0], "BBBB0002") && !strcmp(out[1], "CCCC0003"),
+          "lash-up: both tags, lead loco first");
+    for (int i = 0; i < 20; i++) { char u[15]; snprintf(u, sizeof u, "T%02d", i); t.add(u, 40000 + i); }
+    n = t.since(40000, 40100, out, 4);
+    CHECK(n == 4 && !strcmp(out[0], "T08"), "oldest tags drop out when the list is full");
+    RecentTags w;                          // across the millis() wrap
+    w.add("DDDD0004", 0xFFFFFF00u);
+    n = w.since(0xFFFFFE00u, 0x00000100u, out, 4);
+    CHECK(n == 1, "tag window across the millis() wrap");
   }
   printf(fails ? "\n%d FAILED\n" : "\nall passed\n", fails);
   return fails ? 1 : 0;
