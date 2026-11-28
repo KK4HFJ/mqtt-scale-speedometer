@@ -106,7 +106,7 @@ Prefix `layout/speedo/<NODE_NAME>`:
 Without RFID, `cab` and `step` (the loco's DCC-EX speed step, 1–126) are included only when exactly
 one loco is moving, according to `layout/loco/+` from the bridge (`"by":"only_moving"`), and only
 while `layout/bridge/status` is `online` (the retained loco topics outlive the bridge). With a
-registered tag they're always there (`"by":"tag"`). That pairing of "step N gives X scale mph" is
+registered tag, `cab` is always there (`"by":"tag"`), and `step` too while the bridge is online. That pairing of "step N gives X scale mph" is
 the raw material for speed tables and matching locos for consists.
 
 Watch it: `mosquitto_sub -v -t 'layout/speedo/#'`
@@ -131,9 +131,11 @@ tags ignored).
 - Hardware, 28 Nov 2026, classic ESP32 (core 3.3.12), LM393 IR module plus a jumper: A→B, B→A, many
   passes giving one reading, timeout and recovery, and config saved across a reboot all pass. Compiles
   for the S3 and the classic ESP32, with RFID on or off.
-- PN532, first bench test (classic ESP32, MIFARE card): read the first tag, then nothing (the old
-  IRQ-armed code). Rewritten 28 Nov to use the library's blocking read in its own task, the way
-  Adafruit's example works, which passed every test on the same wiring. Re-test pending.
+- PN532, 28 Nov, classic ESP32, HiLetgo V3, MIFARE card: boot detection, taps read (4 of 5 on the
+  clean run), a card held on the reader reported once, a reading naming the tagged loco, detection after
+  two software resets, and IR timing with a card on the reader all pass. (The first version, armed
+  through IRQ, read one tag and then stopped; the reader now runs in its own task.) Still to try: NTAG213
+  stickers.
 - Not yet tested on hardware: the status LED, cab/step with the bridge running.
 
 ## License
