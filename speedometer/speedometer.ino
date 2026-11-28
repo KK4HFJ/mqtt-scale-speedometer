@@ -185,6 +185,7 @@ TagInfo *findTag(const char *uid) {
 bool pending = false;
 SpeedoReading pendingReading;
 Moving pendingMoving[MAX_LOCOS];     // who was moving at the moment it was timed
+bool pendingBridge = false;          // and whether the bridge was online then
 uint32_t timingStartMs = 0;
 unsigned long tagFlashUntil = 0;     // status LED flashes cyan when a tag is read
 
@@ -336,7 +337,9 @@ void publishReading(const SpeedoReading &r, const Moving *snap) {
   int cab = 0, step = 0;
   if (lead) {
     n += snprintf(j + n, sizeof j - n, ",\"loco\":\"%s\"", lead->name);
-    if (lead->cab) n += snprintf(j + n, sizeof j - n, ",\"cab\":%d,\"step\":%d", lead->cab, stepOf(snap, lead->cab));
+    if (lead->cab) n += snprintf(j + n, sizeof j - n, ",\"cab\":%d", lead->cab);
+    if (lead->cab && pendingBridge)               // the speed step only comes from a live bridge
+      n += snprintf(j + n, sizeof j - n, ",\"step\":%d", stepOf(snap, lead->cab));
     n += snprintf(j + n, sizeof j - n, ",\"by\":\"tag\"");
   } else {
     int movers = 0;
@@ -457,6 +460,7 @@ void took(const SpeedoReading &r) {
   if (!r.valid) return;
   show(r.scaleMph);                                  // display: right away
   pendingReading = r;                                // MQTT: when the train has cleared
+  pendingBridge = bridgeOnline;
   if (bridgeOnline) memcpy(pendingMoving, moving, sizeof moving);
   else memset(pendingMoving, 0, sizeof pendingMoving);
   pending = true;
